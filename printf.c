@@ -458,7 +458,20 @@ static size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
     }
   }
 
-  return _out_rev(out, buffer, idx, maxlen, buf, len, width, flags);
+  unsigned z = 0;
+  if (flags & FLAGS_ADAPT_EXP) {
+    while (buf[z] == '0') {
+      if (z < len)
+	++z;
+      else {
+	--z; break;
+      }
+    }
+    if (buf[z] == '.')
+      ++z;
+  }
+
+  return _out_rev(out, buffer, idx, maxlen, buf+z, len-z, width, flags);
 }
 
 
@@ -554,7 +567,7 @@ static size_t _etoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
 
   // output the floating part
   const size_t start_idx = idx;
-  idx = _ftoa(out, buffer, idx, maxlen, negative ? -value : value, prec, fwidth, flags & ~FLAGS_ADAPT_EXP);
+  idx = _ftoa(out, buffer, idx, maxlen, negative ? -value : value, prec, fwidth, flags);
 
   // output the exponent part
   if (minwidth) {
