@@ -51,23 +51,16 @@
 #define PRINTF_NTOA_BUFFER_SIZE    32U
 #endif
 
-// 'ftoa' conversion buffer size, this must be big enough to hold one converted
-// float number including padded zeros (dynamically created on stack)
-// default: 32 byte
-#ifndef PRINTF_FTOA_BUFFER_SIZE
-#define PRINTF_FTOA_BUFFER_SIZE    32U
-#endif
-
 // support for the floating point type (%f)
 // default: activated
 #ifndef PRINTF_DISABLE_SUPPORT_FLOAT
-#define PRINTF_SUPPORT_FLOAT
+#define PRINTF_SUPPORT_FLOAT 1
 #endif
 
 // support for exponential floating point notation (%e/%g)
 // default: activated
 #ifndef PRINTF_DISABLE_SUPPORT_EXPONENTIAL
-#define PRINTF_SUPPORT_EXPONENTIAL
+#define PRINTF_SUPPORT_EXPONENTIAL 1
 #endif
 
 // define the default floating point precision
@@ -76,23 +69,52 @@
 #define PRINTF_DEFAULT_FLOAT_PRECISION  6U
 #endif
 
+// define largest number of decimal digits for %f.
+// default: 9
+#ifndef PRINTF_MAX_FTOA_PREC
+#define PRINTF_MAX_FTOA_PREC  16
+#endif
+
 // define the largest float suitable to print with %f
 // default: 1e9
-#ifndef PRINTF_MAX_FLOAT
-#define PRINTF_MAX_FLOAT  1e9
+#ifndef PRINTF_MAX_FLOAT_WHOLE_DIGS
+#define PRINTF_MAX_FLOAT_WHOLE_DIGS  20
 #endif
+
+#ifndef PRINTF_MAX_FLOAT
+#define CONCAT_(x, y) x##y
+#define CONCAT(x, y) CONCAT_(x,y)
+#define PRINTF_MAX_FLOAT  CONCAT (1e, PRINTF_MAX_FLOAT_WHOLE_DIGS)
+#endif
+
+// 'ftoa' conversion buffer size, this must be big enough to hold one converted
+// float number including padded zeros (dynamically created on stack)
+#ifndef PRINTF_FTOA_BUFFER_SIZE
+#define PRINTF_FTOA_BUFFER_SIZE  (PRINTF_MAX_FLOAT_WHOLE_DIGS + PRINTF_MAX_FTOA_PREC + 3)
+#endif
+
 
 // support for the long long types (%llu or %p)
 // default: activated
 #ifndef PRINTF_DISABLE_SUPPORT_LONG_LONG
-#define PRINTF_SUPPORT_LONG_LONG
+#define PRINTF_SUPPORT_LONG_LONG 1
 #endif
 
 // support for the ptrdiff_t type (%t)
 // ptrdiff_t is normally defined in <stddef.h> as long or long long type
 // default: activated
 #ifndef PRINTF_DISABLE_SUPPORT_PTRDIFF_T
-#define PRINTF_SUPPORT_PTRDIFF_T
+#define PRINTF_SUPPORT_PTRDIFF_T 1
+#endif
+
+// Decide for method to test for not-a-number.
+#if PRINTF_SUPPORT_FLOAT
+#if PRINTF_SUPPORT_LONG_LONG
+static bool is_nan(double x) {
+  return 0x7ff0000000000000ll < (*(long long *) (&x) & 0x7fffffffffffffffll); }
+#else
+static bool is_nan(double x) { return x != x; } // Gcc optimizes this away.
+#endif
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -334,7 +356,6 @@ static size_t _ntoa_long_long(out_fct_type out, char* buffer, size_t idx, size_t
 static size_t _etoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags);
 #endif
 
-
 // internal ftoa for fixed decimal floating point
 static size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags)
 {
@@ -343,25 +364,29 @@ static size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
   double diff = 0.0;
 
   // powers of 10
-  static const double pow10[] = { 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000 };
+  static const double pow10[] = {
+    1e00, 1e01, 1e02, 1e03, 1e04, 1e05, 1e06, 1e07, 1e08, 1e09,
+    1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19 };
 
   // test for special values
-  if (value != value)
+  if (is_nan (value))
     return _out_rev(out, buffer, idx, maxlen, "nan", 3, width, flags);
   if (value < -DBL_MAX)
     return _out_rev(out, buffer, idx, maxlen, "fni-", 4, width, flags);
   if (value > DBL_MAX)
     return _out_rev(out, buffer, idx, maxlen, (flags & FLAGS_PLUS) ? "fni+" : "fni", (flags & FLAGS_PLUS) ? 4U : 3U, width, flags);
 
+#ifdef PRINTF_MAX_FLOAT
   // test for very large values
   // standard printf behavior is to print EVERY whole number digit -- which could be 100s of characters overflowing your buffers == bad
-  if ((value > PRINTF_MAX_FLOAT) || (value < -PRINTF_MAX_FLOAT)) {
+  if ((value >= PRINTF_MAX_FLOAT) || (value <= -PRINTF_MAX_FLOAT)) {
 #if defined(PRINTF_SUPPORT_EXPONENTIAL)
     return _etoa(out, buffer, idx, maxlen, value, prec, width, flags);
 #else
     return 0U;
 #endif
   }
+#endif
 
   // test for negative
   bool negative = false;
@@ -374,11 +399,12 @@ static size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
   if (!(flags & FLAGS_PRECISION)) {
     prec = PRINTF_DEFAULT_FLOAT_PRECISION;
   }
-  // limit precision to 9, cause a prec >= 10 can lead to overflow errors
-  while ((len < PRINTF_FTOA_BUFFER_SIZE) && (prec > 9U)) {
-    buf[len++] = '0';
-    prec--;
-  }
+  else
+    // limit precision where only noise can be expected
+    while ((len < PRINTF_FTOA_BUFFER_SIZE) && (prec > PRINTF_MAX_FTOA_PREC)) {
+      buf[len++] = '0';
+      prec--;
+    }
 
   int whole = (int)value;
   double tmp = (value - whole) * pow10[prec];
@@ -480,7 +506,7 @@ static size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
 static size_t _etoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags)
 {
   // check for NaN and special values
-  if ((value != value) || (value > DBL_MAX) || (value < -DBL_MAX)) {
+  if (is_nan (value) || (value > DBL_MAX) || (value < -DBL_MAX)) {
     return _ftoa(out, buffer, idx, maxlen, value, prec, width, flags);
   }
 
