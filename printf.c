@@ -170,11 +170,22 @@ static inline size_t _room(const Sink* s)
 }
 
 
+// below this length a plain loop beats a library call
+#define PRINTF_SHORT_COPY 16U
+
 static inline void _put_n(Sink* s, const char* str, size_t n)
 {
   if (n <= _room(s)) {
-    memcpy(s->buf + s->idx, str, n);
+    char* d = s->buf + s->idx;
     s->idx += n;
+    if (n < PRINTF_SHORT_COPY) {
+      for (size_t i = 0U; i < n; i++) {
+        d[i] = str[i];
+      }
+    }
+    else {
+      memcpy(d, str, n);
+    }
   }
   else {
     for (size_t i = 0U; i < n; i++) {
@@ -187,30 +198,20 @@ static inline void _put_n(Sink* s, const char* str, size_t n)
 static inline void _put_fill(Sink* s, char character, size_t n)
 {
   if (n <= _room(s)) {
-    memset(s->buf + s->idx, character, n);
+    char* d = s->buf + s->idx;
     s->idx += n;
+    if (n < PRINTF_SHORT_COPY) {
+      for (size_t i = 0U; i < n; i++) {
+        d[i] = character;
+      }
+    }
+    else {
+      memset(d, character, n);
+    }
   }
   else {
     for (size_t i = 0U; i < n; i++) {
       _put(s, character);
-    }
-  }
-}
-
-
-// output buf[n-1] .. buf[0]
-static inline void _put_rev(Sink* s, const char* buf, size_t n)
-{
-  if (n <= _room(s)) {
-    char* d = s->buf + s->idx;
-    s->idx += n;
-    while (n) {
-      *d++ = buf[--n];
-    }
-  }
-  else {
-    while (n) {
-      _put(s, buf[--n]);
     }
   }
 }
@@ -245,22 +246,28 @@ static unsigned int _atoi(const char** str)
 }
 
 
-// fill buf[len, upto) with ch, bounded by the buffer size; returns the new length
-static inline size_t _fill(char* buf, size_t len, size_t bufsize, size_t upto, char ch)
+// prepend n copies of ch before p, bounded by the start of the buffer
+static inline char* _fill_rev(char* buf, char* p, size_t n, char ch)
 {
-  if (upto > bufsize) {
-    upto = bufsize;
+  const size_t room = (size_t)(p - buf);
+  if (n > room) {
+    n = room;
   }
-  if (upto > len) {
-    memset(buf + len, ch, upto - len);
-    len = upto;
+  p -= n;
+  if (n < PRINTF_SHORT_COPY) {
+    for (size_t i = 0U; i < n; i++) {
+      p[i] = ch;
+    }
   }
-  return len;
+  else {
+    memset(p, ch, n);
+  }
+  return p;
 }
 
 
-// output the specified string in reverse, taking care of any zero-padding
-static void _out_rev(Sink* s, const char* buf, size_t len, unsigned int width, unsigned int flags)
+// output a formatted number, taking care of the field width
+static void _out_num(Sink* s, const char* p, size_t len, unsigned int width, unsigned int flags)
 {
   const size_t start_idx = s->idx;
 
@@ -269,7 +276,7 @@ static void _out_rev(Sink* s, const char* buf, size_t len, unsigned int width, u
     _put_fill(s, ' ', width - len);
   }
 
-  _put_rev(s, buf, len);
+  _put_n(s, p, len);
 
   // append pad spaces up to given width
   if ((flags & FLAGS_LEFT) && (s->idx - start_idx < width)) {
@@ -278,55 +285,61 @@ static void _out_rev(Sink* s, const char* buf, size_t len, unsigned int width, u
 }
 
 
-// internal itoa format
-static void _ntoa_format(Sink* s, char* buf, size_t len, bool negative, unsigned int base, unsigned int prec, unsigned int width, unsigned int flags)
+// internal itoa format; the digits sit at the end of buf, from p on
+static void _ntoa_format(Sink* s, char* buf, char* p, bool negative, unsigned int base, unsigned int prec, unsigned int width, unsigned int flags)
 {
+  char* const end = buf + PRINTF_NTOA_BUFFER_SIZE;
+  size_t len = (size_t)(end - p);
+
   // pad leading zeros
   if (!(flags & FLAGS_LEFT)) {
     if (width && (flags & FLAGS_ZEROPAD) && (negative || (flags & (FLAGS_PLUS | FLAGS_SPACE)))) {
       width--;
     }
-    len = _fill(buf, len, PRINTF_NTOA_BUFFER_SIZE, prec, '0');
-    if (flags & FLAGS_ZEROPAD) {
-      len = _fill(buf, len, PRINTF_NTOA_BUFFER_SIZE, width, '0');
+    if (len < prec) {
+      p = _fill_rev(buf, p, prec - len, '0');
     }
+    if ((flags & FLAGS_ZEROPAD) && ((size_t)(end - p) < width)) {
+      p = _fill_rev(buf, p, width - (size_t)(end - p), '0');
+    }
+    len = (size_t)(end - p);
   }
 
   // handle hash
   if (flags & FLAGS_HASH) {
     if (!(flags & FLAGS_PRECISION) && len && ((len == prec) || (len == width))) {
-      len--;
-      if (len && (base == 16U)) {
-        len--;
+      p++;
+      if ((p < end) && (base == 16U)) {
+        p++;
       }
     }
-    if ((base == 16U) && !(flags & FLAGS_UPPERCASE) && (len < PRINTF_NTOA_BUFFER_SIZE)) {
-      buf[len++] = 'x';
+    if ((base == 16U) && !(flags & FLAGS_UPPERCASE) && (p > buf)) {
+      *--p = 'x';
     }
-    else if ((base == 16U) && (flags & FLAGS_UPPERCASE) && (len < PRINTF_NTOA_BUFFER_SIZE)) {
-      buf[len++] = 'X';
+    else if ((base == 16U) && (flags & FLAGS_UPPERCASE) && (p > buf)) {
+      *--p = 'X';
     }
-    else if ((base == 2U) && (len < PRINTF_NTOA_BUFFER_SIZE)) {
-      buf[len++] = 'b';
+    else if ((base == 2U) && (p > buf)) {
+      *--p = 'b';
     }
-    if (len < PRINTF_NTOA_BUFFER_SIZE) {
-      buf[len++] = '0';
+    if (p > buf) {
+      *--p = '0';
     }
   }
 
-  if (len < PRINTF_NTOA_BUFFER_SIZE) {
+  if (p > buf) {
     if (negative) {
-      buf[len++] = '-';
+      *--p = '-';
     }
     else if (flags & FLAGS_PLUS) {
-      buf[len++] = '+';  // ignore the space if the '+' exists
+      *--p = '+';  // ignore the space if the '+' exists
     }
     else if (flags & FLAGS_SPACE) {
-      buf[len++] = ' ';
+      *--p = ' ';
     }
   }
 
-  _out_rev(s, buf, len, width, flags);
+  _out_num(s, p, (size_t)(end - p), width, flags);
 }
 
 
@@ -344,23 +357,23 @@ static const char _digit_pairs[201] =
   "90919293949596979899";
 
 
-// append the decimal digits of value in reverse order, bounded by the buffer
-static inline size_t _rev_digits(char* buf, size_t len, size_t bufsize, unsigned long long value)
+// prepend the decimal digits of value, bounded by the start of the buffer
+static inline char* _rev_digits(char* buf, char* p, unsigned long long value)
 {
-  while ((value >= 100U) && (len + 1U < bufsize)) {
+  while ((value >= 100U) && (p - buf >= 2)) {
     const unsigned int d = (unsigned int)(value % 100U);
     value /= 100U;
-    buf[len++] = _digit_pairs[2U * d + 1U];
-    buf[len++] = _digit_pairs[2U * d];
+    p -= 2;
+    memcpy(p, _digit_pairs + 2U * d, 2U);
   }
-  if ((value >= 10U) && (len + 1U < bufsize)) {
-    buf[len++] = _digit_pairs[2U * (unsigned int)value + 1U];
-    buf[len++] = _digit_pairs[2U * (unsigned int)value];
+  if ((value >= 10U) && (p - buf >= 2)) {
+    p -= 2;
+    memcpy(p, _digit_pairs + 2U * (unsigned int)value, 2U);
   }
-  else if (len < bufsize) {
-    buf[len++] = (char)('0' + (unsigned int)(value % 10U));
+  else if (p > buf) {
+    *--p = (char)('0' + (unsigned int)(value % 10U));
   }
-  return len;
+  return p;
 }
 
 
@@ -375,7 +388,7 @@ static inline void _ntoa_long(Sink* s, unsigned long value, bool negative, unsig
 static void _ntoa_long(Sink* s, unsigned long value, bool negative, unsigned long base, unsigned int prec, unsigned int width, unsigned int flags)
 {
   char buf[PRINTF_NTOA_BUFFER_SIZE];
-  size_t len = 0U;
+  char* p = buf + PRINTF_NTOA_BUFFER_SIZE;
 
   // no hash for 0 values
   if (!value) {
@@ -385,16 +398,16 @@ static void _ntoa_long(Sink* s, unsigned long value, bool negative, unsigned lon
   // write if precision != 0 and value is != 0
   if (!(flags & FLAGS_PRECISION) || value) {
     if (base == 10U) {
-      len = _rev_digits(buf, len, PRINTF_NTOA_BUFFER_SIZE, value);
+      p = _rev_digits(buf, p, value);
     }
     else do {
       const char digit = (char)(value % base);
-      buf[len++] = digit < 10 ? '0' + digit : (flags & FLAGS_UPPERCASE ? 'A' : 'a') + digit - 10;
+      *--p = digit < 10 ? '0' + digit : (flags & FLAGS_UPPERCASE ? 'A' : 'a') + digit - 10;
       value /= base;
-    } while (value && (len < PRINTF_NTOA_BUFFER_SIZE));
+    } while (value && (p > buf));
   }
 
-  _ntoa_format(s, buf, len, negative, (unsigned int)base, prec, width, flags);
+  _ntoa_format(s, buf, p, negative, (unsigned int)base, prec, width, flags);
 }
 
 
@@ -406,7 +419,7 @@ static void _ntoa_long(Sink* s, unsigned long value, bool negative, unsigned lon
 static void _ntoa_long_long(Sink* s, unsigned long long value, bool negative, unsigned long long base, unsigned int prec, unsigned int width, unsigned int flags)
 {
   char buf[PRINTF_NTOA_BUFFER_SIZE];
-  size_t len = 0U;
+  char* p = buf + PRINTF_NTOA_BUFFER_SIZE;
 
   // no hash for 0 values
   if (!value) {
@@ -416,16 +429,16 @@ static void _ntoa_long_long(Sink* s, unsigned long long value, bool negative, un
   // write if precision != 0 and value is != 0
   if (!(flags & FLAGS_PRECISION) || value) {
     if (base == 10U) {
-      len = _rev_digits(buf, len, PRINTF_NTOA_BUFFER_SIZE, value);
+      p = _rev_digits(buf, p, value);
     }
     else do {
       const char digit = (char)(value % base);
-      buf[len++] = digit < 10 ? '0' + digit : (flags & FLAGS_UPPERCASE ? 'A' : 'a') + digit - 10;
+      *--p = digit < 10 ? '0' + digit : (flags & FLAGS_UPPERCASE ? 'A' : 'a') + digit - 10;
       value /= base;
-    } while (value && (len < PRINTF_NTOA_BUFFER_SIZE));
+    } while (value && (p > buf));
   }
 
-  _ntoa_format(s, buf, len, negative, (unsigned int)base, prec, width, flags);
+  _ntoa_format(s, buf, p, negative, (unsigned int)base, prec, width, flags);
 }
 #endif  // PRINTF_SUPPORT_LONG_LONG
 
@@ -448,20 +461,22 @@ static void _etoa(Sink* s, double value, unsigned int prec, unsigned int width, 
 static void _ftoa(Sink* s, double value, unsigned int prec, unsigned int width, unsigned int flags)
 {
   char buf[PRINTF_FTOA_BUFFER_SIZE];
-  size_t len  = 0U;
+  char* const end = buf + PRINTF_FTOA_BUFFER_SIZE;
+  char* e = end;    // one past the last digit
+  char* p = end;    // first character
   double diff = 0.0;
 
   // test for special values
   if (is_nan (value)) {
-    _out_rev(s, "nan", 3, width, flags);
+    _out_num(s, "nan", 3, width, flags);
     return;
   }
   if (value < -DBL_MAX) {
-    _out_rev(s, "fni-", 4, width, flags);
+    _out_num(s, "-inf", 4, width, flags);
     return;
   }
   if (value > DBL_MAX) {
-    _out_rev(s, (flags & FLAGS_PLUS) ? "fni+" : "fni", (flags & FLAGS_PLUS) ? 4U : 3U, width, flags);
+    _out_num(s, (flags & FLAGS_PLUS) ? "+inf" : "inf", (flags & FLAGS_PLUS) ? 4U : 3U, width, flags);
     return;
   }
 
@@ -489,7 +504,7 @@ static void _ftoa(Sink* s, double value, unsigned int prec, unsigned int width, 
   }
   else if (prec > PRINTF_MAX_FTOA_PREC) {
     // limit precision where only noise can be expected
-    len = _fill(buf, len, PRINTF_FTOA_BUFFER_SIZE, prec - PRINTF_MAX_FTOA_PREC, '0');
+    p = _fill_rev(buf, p, prec - PRINTF_MAX_FTOA_PREC, '0');
     prec = PRINTF_MAX_FTOA_PREC;
   }
 
@@ -520,36 +535,33 @@ static void _ftoa(Sink* s, double value, unsigned int prec, unsigned int width, 
       // 1.5 -> 2, but 2.5 -> 2
       ++whole;
     }
-    if ((flags & FLAGS_HASH) && (len < PRINTF_FTOA_BUFFER_SIZE)) {
-      buf[len++] = '.';
+    if ((flags & FLAGS_HASH) && (p > buf)) {
+      *--p = '.';
     }
   }
   else {
     // now do fractional part, as an unsigned number, then leading zeros up to prec
-    const size_t start = len;
-    len = _rev_digits(buf, len, PRINTF_FTOA_BUFFER_SIZE, frac);
-    len = _fill(buf, len, PRINTF_FTOA_BUFFER_SIZE, start + prec, '0');
-    if (len < PRINTF_FTOA_BUFFER_SIZE) {
+    char* const start = p;
+    p = _rev_digits(buf, p, frac);
+    if ((size_t)(start - p) < prec) {
+      p = _fill_rev(buf, p, prec - (size_t)(start - p), '0');
+    }
+    if (p > buf) {
       // add decimal
-      buf[len++] = '.';
+      *--p = '.';
     }
   }
 
-  // do whole part, number is reversed
-  len = _rev_digits(buf, len, PRINTF_FTOA_BUFFER_SIZE, whole);
+  // do whole part
+  p = _rev_digits(buf, p, whole);
 
   // %g: drop trailing zeros of the fraction and a then-bare decimal point
   if ((flags & FLAGS_ADAPT_EXP) && !(flags & FLAGS_HASH) && prec) {
-    size_t z = 0U;
-    while ((z < len) && (buf[z] == '0')) {
-      ++z;
+    while ((e > p) && (e[-1] == '0')) {
+      e--;
     }
-    if ((z < len) && (buf[z] == '.')) {
-      ++z;
-    }
-    len -= z;
-    for (size_t i = 0U; i < len; i++) {
-      buf[i] = buf[i + z];
+    if ((e > p) && (e[-1] == '.')) {
+      e--;
     }
   }
 
@@ -558,22 +570,24 @@ static void _ftoa(Sink* s, double value, unsigned int prec, unsigned int width, 
     if (width && (negative || (flags & (FLAGS_PLUS | FLAGS_SPACE)))) {
       width--;
     }
-    len = _fill(buf, len, PRINTF_FTOA_BUFFER_SIZE, width, '0');
+    if ((size_t)(e - p) < width) {
+      p = _fill_rev(buf, p, width - (size_t)(e - p), '0');
+    }
   }
 
-  if (len < PRINTF_FTOA_BUFFER_SIZE) {
+  if (p > buf) {
     if (negative) {
-      buf[len++] = '-';
+      *--p = '-';
     }
     else if (flags & FLAGS_PLUS) {
-      buf[len++] = '+';  // ignore the space if the '+' exists
+      *--p = '+';  // ignore the space if the '+' exists
     }
     else if (flags & FLAGS_SPACE) {
-      buf[len++] = ' ';
+      *--p = ' ';
     }
   }
 
-  _out_rev(s, buf, len, width, flags);
+  _out_num(s, p, (size_t)(e - p), width, flags);
 }
 
 
