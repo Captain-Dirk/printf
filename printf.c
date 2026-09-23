@@ -344,6 +344,26 @@ static const char _digit_pairs[201] =
   "90919293949596979899";
 
 
+// append the decimal digits of value in reverse order, bounded by the buffer
+static inline size_t _rev_digits(char* buf, size_t len, size_t bufsize, unsigned long long value)
+{
+  while ((value >= 100U) && (len + 1U < bufsize)) {
+    const unsigned int d = (unsigned int)(value % 100U);
+    value /= 100U;
+    buf[len++] = _digit_pairs[2U * d + 1U];
+    buf[len++] = _digit_pairs[2U * d];
+  }
+  if ((value >= 10U) && (len + 1U < bufsize)) {
+    buf[len++] = _digit_pairs[2U * (unsigned int)value + 1U];
+    buf[len++] = _digit_pairs[2U * (unsigned int)value];
+  }
+  else if (len < bufsize) {
+    buf[len++] = (char)('0' + (unsigned int)(value % 10U));
+  }
+  return len;
+}
+
+
 // internal itoa for 'long' type
 #if defined(PRINTF_SUPPORT_LONG_LONG)
 static void _ntoa_long_long(Sink* s, unsigned long long value, bool negative, unsigned long long base, unsigned int prec, unsigned int width, unsigned int flags);
@@ -365,20 +385,7 @@ static void _ntoa_long(Sink* s, unsigned long value, bool negative, unsigned lon
   // write if precision != 0 and value is != 0
   if (!(flags & FLAGS_PRECISION) || value) {
     if (base == 10U) {
-      // two digits per division; a 64-bit value has at most 20 digits, the buffer holds 32
-      while (value >= 100U) {
-        const unsigned int d = (unsigned int)(value % 100U);
-        value /= 100U;
-        buf[len++] = _digit_pairs[2U * d + 1U];
-        buf[len++] = _digit_pairs[2U * d];
-      }
-      if (value >= 10U) {
-        buf[len++] = _digit_pairs[2U * (unsigned int)value + 1U];
-        buf[len++] = _digit_pairs[2U * (unsigned int)value];
-      }
-      else {
-        buf[len++] = (char)('0' + (unsigned int)value);
-      }
+      len = _rev_digits(buf, len, PRINTF_NTOA_BUFFER_SIZE, value);
     }
     else do {
       const char digit = (char)(value % base);
@@ -409,20 +416,7 @@ static void _ntoa_long_long(Sink* s, unsigned long long value, bool negative, un
   // write if precision != 0 and value is != 0
   if (!(flags & FLAGS_PRECISION) || value) {
     if (base == 10U) {
-      // two digits per division; a 64-bit value has at most 20 digits, the buffer holds 32
-      while (value >= 100U) {
-        const unsigned int d = (unsigned int)(value % 100U);
-        value /= 100U;
-        buf[len++] = _digit_pairs[2U * d + 1U];
-        buf[len++] = _digit_pairs[2U * d];
-      }
-      if (value >= 10U) {
-        buf[len++] = _digit_pairs[2U * (unsigned int)value + 1U];
-        buf[len++] = _digit_pairs[2U * (unsigned int)value];
-      }
-      else {
-        buf[len++] = (char)('0' + (unsigned int)value);
-      }
+      len = _rev_digits(buf, len, PRINTF_NTOA_BUFFER_SIZE, value);
     }
     else do {
       const char digit = (char)(value % base);
@@ -531,17 +525,10 @@ static void _ftoa(Sink* s, double value, unsigned int prec, unsigned int width, 
     }
   }
   else {
-    unsigned int count = prec;
-    // now do fractional part, as an unsigned number
-    while (len < PRINTF_FTOA_BUFFER_SIZE) {
-      --count;
-      buf[len++] = (char)(48U + (frac % 10U));
-      if (!(frac /= 10U)) {
-        break;
-      }
-    }
-    // add extra 0s
-    len = _fill(buf, len, PRINTF_FTOA_BUFFER_SIZE, len + count, '0');
+    // now do fractional part, as an unsigned number, then leading zeros up to prec
+    const size_t start = len;
+    len = _rev_digits(buf, len, PRINTF_FTOA_BUFFER_SIZE, frac);
+    len = _fill(buf, len, PRINTF_FTOA_BUFFER_SIZE, start + prec, '0');
     if (len < PRINTF_FTOA_BUFFER_SIZE) {
       // add decimal
       buf[len++] = '.';
@@ -549,12 +536,7 @@ static void _ftoa(Sink* s, double value, unsigned int prec, unsigned int width, 
   }
 
   // do whole part, number is reversed
-  while (len < PRINTF_FTOA_BUFFER_SIZE) {
-    buf[len++] = (char)(48 + (whole % 10));
-    if (!(whole /= 10)) {
-      break;
-    }
-  }
+  len = _rev_digits(buf, len, PRINTF_FTOA_BUFFER_SIZE, whole);
 
   // %g: drop trailing zeros of the fraction and a then-bare decimal point
   if ((flags & FLAGS_ADAPT_EXP) && !(flags & FLAGS_HASH) && prec) {
