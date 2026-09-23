@@ -141,61 +141,88 @@ static bool sign_bit(double x) {
 #endif
 
 
-// output function type
-typedef void (*out_fct_type)(char character, void* buffer, size_t idx, size_t maxlen);
-
-
-// wrapper (used as buffer) for output function type
+// output sink: a bounded buffer, or a character callback for printf/fctprintf
 typedef struct {
-  void  (*fct)(char character, void* arg);
-  void* arg;
-} out_fct_wrap_type;
+  char*  buf;    // direct destination, NULL for a callback sink
+  size_t idx;    // characters produced so far, the return value
+  size_t max;    // capacity of buf, 0 for a callback sink
+  void (*fct)(char character, void* arg);
+  void*  arg;
+} Sink;
 
 
-// internal buffer output
-static inline void _out_buffer(char character, void* buffer, size_t idx, size_t maxlen)
+static inline void _put(Sink* s, char character)
 {
-  if (idx < maxlen) {
-    ((char*)buffer)[idx] = character;
+  if (s->idx < s->max) {
+    s->buf[s->idx] = character;
+  }
+  else if (s->fct && character) {
+    s->fct(character, s->arg);
+  }
+  s->idx++;
+}
+
+
+// room left in the direct buffer
+static inline size_t _room(const Sink* s)
+{
+  return s->idx < s->max ? s->max - s->idx : 0U;
+}
+
+
+static inline void _put_n(Sink* s, const char* str, size_t n)
+{
+  if (n <= _room(s)) {
+    memcpy(s->buf + s->idx, str, n);
+    s->idx += n;
+  }
+  else {
+    for (size_t i = 0U; i < n; i++) {
+      _put(s, str[i]);
+    }
   }
 }
 
 
-// internal null output
-static inline void _out_null(char character, void* buffer, size_t idx, size_t maxlen)
+static inline void _put_fill(Sink* s, char character, size_t n)
 {
-  (void)character; (void)buffer; (void)idx; (void)maxlen;
-}
-
-
-// internal _putchar wrapper
-static inline void _out_char(char character, void* buffer, size_t idx, size_t maxlen)
-{
-  (void)buffer; (void)idx; (void)maxlen;
-  if (character) {
-    _putchar(character);
+  if (n <= _room(s)) {
+    memset(s->buf + s->idx, character, n);
+    s->idx += n;
+  }
+  else {
+    for (size_t i = 0U; i < n; i++) {
+      _put(s, character);
+    }
   }
 }
 
 
-// internal output function wrapper
-static inline void _out_fct(char character, void* buffer, size_t idx, size_t maxlen)
+// output buf[n-1] .. buf[0]
+static inline void _put_rev(Sink* s, const char* buf, size_t n)
 {
-  (void)idx; (void)maxlen;
-  if (character) {
-    // buffer is the output fct pointer
-    ((out_fct_wrap_type*)buffer)->fct(character, ((out_fct_wrap_type*)buffer)->arg);
+  if (n <= _room(s)) {
+    char* d = s->buf + s->idx;
+    s->idx += n;
+    while (n) {
+      *d++ = buf[--n];
+    }
+  }
+  else {
+    while (n) {
+      _put(s, buf[--n]);
+    }
   }
 }
 
 
 // internal secure strlen
 // \return The length of the string (excluding the terminating 0) limited by 'maxsize'
-static inline unsigned int _strnlen_s(const char* str, size_t maxsize)
+static inline size_t _strnlen_s(const char* str, size_t maxsize)
 {
-  const char* s;
-  for (s = str; *s && maxsize--; ++s);
-  return (unsigned int)(s - str);
+  const char* e;
+  for (e = str; *e && maxsize--; ++e);
+  return (size_t)(e - str);
 }
 
 
@@ -233,35 +260,26 @@ static inline size_t _fill(char* buf, size_t len, size_t bufsize, size_t upto, c
 
 
 // output the specified string in reverse, taking care of any zero-padding
-static size_t _out_rev(out_fct_type out, char* buffer, size_t idx, size_t maxlen, const char* buf, size_t len, unsigned int width, unsigned int flags)
+static void _out_rev(Sink* s, const char* buf, size_t len, unsigned int width, unsigned int flags)
 {
-  const size_t start_idx = idx;
+  const size_t start_idx = s->idx;
 
   // pad spaces up to given width
-  if (!(flags & FLAGS_LEFT) && !(flags & FLAGS_ZEROPAD)) {
-    for (size_t i = len; i < width; i++) {
-      out(' ', buffer, idx++, maxlen);
-    }
+  if (!(flags & FLAGS_LEFT) && !(flags & FLAGS_ZEROPAD) && (len < width)) {
+    _put_fill(s, ' ', width - len);
   }
 
-  // reverse string
-  while (len) {
-    out(buf[--len], buffer, idx++, maxlen);
-  }
+  _put_rev(s, buf, len);
 
   // append pad spaces up to given width
-  if (flags & FLAGS_LEFT) {
-    while (idx - start_idx < width) {
-      out(' ', buffer, idx++, maxlen);
-    }
+  if ((flags & FLAGS_LEFT) && (s->idx - start_idx < width)) {
+    _put_fill(s, ' ', width - (s->idx - start_idx));
   }
-
-  return idx;
 }
 
 
 // internal itoa format
-static size_t _ntoa_format(out_fct_type out, char* buffer, size_t idx, size_t maxlen, char* buf, size_t len, bool negative, unsigned int base, unsigned int prec, unsigned int width, unsigned int flags)
+static void _ntoa_format(Sink* s, char* buf, size_t len, bool negative, unsigned int base, unsigned int prec, unsigned int width, unsigned int flags)
 {
   // pad leading zeros
   if (!(flags & FLAGS_LEFT)) {
@@ -308,12 +326,33 @@ static size_t _ntoa_format(out_fct_type out, char* buffer, size_t idx, size_t ma
     }
   }
 
-  return _out_rev(out, buffer, idx, maxlen, buf, len, width, flags);
+  _out_rev(s, buf, len, width, flags);
 }
 
 
+// "00".."99", for two digits per division
+static const char _digit_pairs[201] =
+  "00010203040506070809"
+  "10111213141516171819"
+  "20212223242526272829"
+  "30313233343536373839"
+  "40414243444546474849"
+  "50515253545556575859"
+  "60616263646566676869"
+  "70717273747576777879"
+  "80818283848586878889"
+  "90919293949596979899";
+
+
 // internal itoa for 'long' type
-static size_t _ntoa_long(out_fct_type out, char* buffer, size_t idx, size_t maxlen, unsigned long value, bool negative, unsigned long base, unsigned int prec, unsigned int width, unsigned int flags)
+#if defined(PRINTF_SUPPORT_LONG_LONG)
+static void _ntoa_long_long(Sink* s, unsigned long long value, bool negative, unsigned long long base, unsigned int prec, unsigned int width, unsigned int flags);
+static inline void _ntoa_long(Sink* s, unsigned long value, bool negative, unsigned long base, unsigned int prec, unsigned int width, unsigned int flags)
+{
+  _ntoa_long_long(s, value, negative, base, prec, width, flags);
+}
+#else
+static void _ntoa_long(Sink* s, unsigned long value, bool negative, unsigned long base, unsigned int prec, unsigned int width, unsigned int flags)
 {
   char buf[PRINTF_NTOA_BUFFER_SIZE];
   size_t len = 0U;
@@ -325,20 +364,39 @@ static size_t _ntoa_long(out_fct_type out, char* buffer, size_t idx, size_t maxl
 
   // write if precision != 0 and value is != 0
   if (!(flags & FLAGS_PRECISION) || value) {
-    do {
+    if (base == 10U) {
+      // two digits per division; a 64-bit value has at most 20 digits, the buffer holds 32
+      while (value >= 100U) {
+        const unsigned int d = (unsigned int)(value % 100U);
+        value /= 100U;
+        buf[len++] = _digit_pairs[2U * d + 1U];
+        buf[len++] = _digit_pairs[2U * d];
+      }
+      if (value >= 10U) {
+        buf[len++] = _digit_pairs[2U * (unsigned int)value + 1U];
+        buf[len++] = _digit_pairs[2U * (unsigned int)value];
+      }
+      else {
+        buf[len++] = (char)('0' + (unsigned int)value);
+      }
+    }
+    else do {
       const char digit = (char)(value % base);
       buf[len++] = digit < 10 ? '0' + digit : (flags & FLAGS_UPPERCASE ? 'A' : 'a') + digit - 10;
       value /= base;
     } while (value && (len < PRINTF_NTOA_BUFFER_SIZE));
   }
 
-  return _ntoa_format(out, buffer, idx, maxlen, buf, len, negative, (unsigned int)base, prec, width, flags);
+  _ntoa_format(s, buf, len, negative, (unsigned int)base, prec, width, flags);
 }
+
+
+#endif  // PRINTF_SUPPORT_LONG_LONG
 
 
 // internal itoa for 'long long' type
 #if defined(PRINTF_SUPPORT_LONG_LONG)
-static size_t _ntoa_long_long(out_fct_type out, char* buffer, size_t idx, size_t maxlen, unsigned long long value, bool negative, unsigned long long base, unsigned int prec, unsigned int width, unsigned int flags)
+static void _ntoa_long_long(Sink* s, unsigned long long value, bool negative, unsigned long long base, unsigned int prec, unsigned int width, unsigned int flags)
 {
   char buf[PRINTF_NTOA_BUFFER_SIZE];
   size_t len = 0U;
@@ -350,14 +408,30 @@ static size_t _ntoa_long_long(out_fct_type out, char* buffer, size_t idx, size_t
 
   // write if precision != 0 and value is != 0
   if (!(flags & FLAGS_PRECISION) || value) {
-    do {
+    if (base == 10U) {
+      // two digits per division; a 64-bit value has at most 20 digits, the buffer holds 32
+      while (value >= 100U) {
+        const unsigned int d = (unsigned int)(value % 100U);
+        value /= 100U;
+        buf[len++] = _digit_pairs[2U * d + 1U];
+        buf[len++] = _digit_pairs[2U * d];
+      }
+      if (value >= 10U) {
+        buf[len++] = _digit_pairs[2U * (unsigned int)value + 1U];
+        buf[len++] = _digit_pairs[2U * (unsigned int)value];
+      }
+      else {
+        buf[len++] = (char)('0' + (unsigned int)value);
+      }
+    }
+    else do {
       const char digit = (char)(value % base);
       buf[len++] = digit < 10 ? '0' + digit : (flags & FLAGS_UPPERCASE ? 'A' : 'a') + digit - 10;
       value /= base;
     } while (value && (len < PRINTF_NTOA_BUFFER_SIZE));
   }
 
-  return _ntoa_format(out, buffer, idx, maxlen, buf, len, negative, (unsigned int)base, prec, width, flags);
+  _ntoa_format(s, buf, len, negative, (unsigned int)base, prec, width, flags);
 }
 #endif  // PRINTF_SUPPORT_LONG_LONG
 
@@ -373,33 +447,38 @@ static const double pow10_tbl[PRINTF_POW10_MAX + 1] = {
 
 #if defined(PRINTF_SUPPORT_EXPONENTIAL)
 // forward declaration so that _ftoa can switch to exp notation for values > PRINTF_MAX_FLOAT
-static size_t _etoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags);
+static void _etoa(Sink* s, double value, unsigned int prec, unsigned int width, unsigned int flags);
 #endif
 
 // internal ftoa for fixed decimal floating point
-static size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags)
+static void _ftoa(Sink* s, double value, unsigned int prec, unsigned int width, unsigned int flags)
 {
   char buf[PRINTF_FTOA_BUFFER_SIZE];
   size_t len  = 0U;
   double diff = 0.0;
 
   // test for special values
-  if (is_nan (value))
-    return _out_rev(out, buffer, idx, maxlen, "nan", 3, width, flags);
-  if (value < -DBL_MAX)
-    return _out_rev(out, buffer, idx, maxlen, "fni-", 4, width, flags);
-  if (value > DBL_MAX)
-    return _out_rev(out, buffer, idx, maxlen, (flags & FLAGS_PLUS) ? "fni+" : "fni", (flags & FLAGS_PLUS) ? 4U : 3U, width, flags);
+  if (is_nan (value)) {
+    _out_rev(s, "nan", 3, width, flags);
+    return;
+  }
+  if (value < -DBL_MAX) {
+    _out_rev(s, "fni-", 4, width, flags);
+    return;
+  }
+  if (value > DBL_MAX) {
+    _out_rev(s, (flags & FLAGS_PLUS) ? "fni+" : "fni", (flags & FLAGS_PLUS) ? 4U : 3U, width, flags);
+    return;
+  }
 
 #ifdef PRINTF_MAX_FLOAT
   // test for very large values
   // standard printf behavior is to print EVERY whole number digit -- which could be 100s of characters overflowing your buffers == bad
   if ((value >= PRINTF_MAX_FLOAT) || (value <= -PRINTF_MAX_FLOAT)) {
 #if defined(PRINTF_SUPPORT_EXPONENTIAL)
-    return _etoa(out, buffer, idx, maxlen, value, prec, width, flags);
-#else
-    return 0U;
+    _etoa(s, value, prec, width, flags);
 #endif
+    return;
   }
 #endif
 
@@ -512,7 +591,7 @@ static size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
     }
   }
 
-  return _out_rev(out, buffer, idx, maxlen, buf, len, width, flags);
+  _out_rev(s, buf, len, width, flags);
 }
 
 
@@ -536,11 +615,12 @@ static double _mantissa(double value, int expval)
 }
 
 // internal ftoa variant for exponential floating-point type, contributed by Martijn Jasperse <m.jasperse@gmail.com>
-static size_t _etoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags)
+static void _etoa(Sink* s, double value, unsigned int prec, unsigned int width, unsigned int flags)
 {
   // check for NaN and special values
   if (is_nan (value) || (value > DBL_MAX) || (value < -DBL_MAX)) {
-    return _ftoa(out, buffer, idx, maxlen, value, prec, width, flags);
+    _ftoa(s, value, prec, width, flags);
+    return;
   }
 
   // determine the sign
@@ -619,44 +699,40 @@ static size_t _etoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, d
   }
 
   // output the floating part
-  const size_t start_idx = idx;
-  idx = _ftoa(out, buffer, idx, maxlen, negative ? -mant : mant, prec, fwidth, flags);
+  const size_t start_idx = s->idx;
+  _ftoa(s, negative ? -mant : mant, prec, fwidth, flags);
 
   // output the exponent part
   if (minwidth) {
     // output the exponential symbol
-    out((flags & FLAGS_UPPERCASE) ? 'E' : 'e', buffer, idx++, maxlen);
+    _put(s, (flags & FLAGS_UPPERCASE) ? 'E' : 'e');
     // output the exponent value
-    idx = _ntoa_long(out, buffer, idx, maxlen, (expval < 0) ? -expval : expval, expval < 0, 10, 0, minwidth-1, FLAGS_ZEROPAD | FLAGS_PLUS);
+    _ntoa_long(s, (expval < 0) ? -expval : expval, expval < 0, 10, 0, minwidth-1, FLAGS_ZEROPAD | FLAGS_PLUS);
     // might need to right-pad spaces
-    if (flags & FLAGS_LEFT) {
-      while (idx - start_idx < width) out(' ', buffer, idx++, maxlen);
+    if ((flags & FLAGS_LEFT) && (s->idx - start_idx < width)) {
+      _put_fill(s, ' ', width - (s->idx - start_idx));
     }
   }
-  return idx;
 }
 #endif  // PRINTF_SUPPORT_EXPONENTIAL
 #endif  // PRINTF_SUPPORT_FLOAT
 
 
 // internal vsnprintf
-static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const char* format, va_list va)
+static void _vsnprintf(Sink* s, const char* format, va_list va)
 {
   unsigned int flags, width, precision, n;
-  size_t idx = 0U;
-
-  if (!buffer) {
-    // use null output function
-    out = _out_null;
-  }
 
   while (*format)
   {
     // format specifier?  %[flags][width][.precision][length]
     if (*format != '%') {
-      // no
-      out(*format, buffer, idx++, maxlen);
-      format++;
+      // no: copy the literal run
+      const char* run = format;
+      while (*format && (*format != '%')) {
+        format++;
+      }
+      _put_n(s, run, (size_t)(format - run));
       continue;
     }
     else {
@@ -790,31 +866,31 @@ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const
           if (flags & FLAGS_LONG_LONG) {
 #if defined(PRINTF_SUPPORT_LONG_LONG)
             const long long value = va_arg(va, long long);
-            idx = _ntoa_long_long(out, buffer, idx, maxlen, (unsigned long long)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
+            _ntoa_long_long(s, (unsigned long long)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
 #endif
           }
           else if (flags & FLAGS_LONG) {
             const long value = va_arg(va, long);
-            idx = _ntoa_long(out, buffer, idx, maxlen, (unsigned long)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
+            _ntoa_long(s, (unsigned long)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
           }
           else {
             const int value = (flags & FLAGS_CHAR) ? (char)va_arg(va, int) : (flags & FLAGS_SHORT) ? (short int)va_arg(va, int) : va_arg(va, int);
-            idx = _ntoa_long(out, buffer, idx, maxlen, (unsigned int)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
+            _ntoa_long(s, (unsigned int)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
           }
         }
         else {
           // unsigned
           if (flags & FLAGS_LONG_LONG) {
 #if defined(PRINTF_SUPPORT_LONG_LONG)
-            idx = _ntoa_long_long(out, buffer, idx, maxlen, va_arg(va, unsigned long long), false, base, precision, width, flags);
+            _ntoa_long_long(s, va_arg(va, unsigned long long), false, base, precision, width, flags);
 #endif
           }
           else if (flags & FLAGS_LONG) {
-            idx = _ntoa_long(out, buffer, idx, maxlen, va_arg(va, unsigned long), false, base, precision, width, flags);
+            _ntoa_long(s, va_arg(va, unsigned long), false, base, precision, width, flags);
           }
           else {
             const unsigned int value = (flags & FLAGS_CHAR) ? (unsigned char)va_arg(va, unsigned int) : (flags & FLAGS_SHORT) ? (unsigned short int)va_arg(va, unsigned int) : va_arg(va, unsigned int);
-            idx = _ntoa_long(out, buffer, idx, maxlen, value, false, base, precision, width, flags);
+            _ntoa_long(s, value, false, base, precision, width, flags);
           }
         }
         format++;
@@ -824,7 +900,7 @@ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const
       case 'f' :
       case 'F' :
         if (*format == 'F') flags |= FLAGS_UPPERCASE;
-        idx = _ftoa(out, buffer, idx, maxlen, va_arg(va, double), precision, width, flags);
+        _ftoa(s, va_arg(va, double), precision, width, flags);
         format++;
         break;
 #if defined(PRINTF_SUPPORT_EXPONENTIAL)
@@ -834,26 +910,21 @@ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const
       case 'G':
         if ((*format == 'g')||(*format == 'G')) flags |= FLAGS_ADAPT_EXP;
         if ((*format == 'E')||(*format == 'G')) flags |= FLAGS_UPPERCASE;
-        idx = _etoa(out, buffer, idx, maxlen, va_arg(va, double), precision, width, flags);
+        _etoa(s, va_arg(va, double), precision, width, flags);
         format++;
         break;
 #endif  // PRINTF_SUPPORT_EXPONENTIAL
 #endif  // PRINTF_SUPPORT_FLOAT
       case 'c' : {
-        unsigned int l = 1U;
         // pre padding
-        if (!(flags & FLAGS_LEFT)) {
-          while (l++ < width) {
-            out(' ', buffer, idx++, maxlen);
-          }
+        if (!(flags & FLAGS_LEFT) && (width > 1U)) {
+          _put_fill(s, ' ', width - 1U);
         }
         // char output
-        out((char)va_arg(va, int), buffer, idx++, maxlen);
+        _put(s, (char)va_arg(va, int));
         // post padding
-        if (flags & FLAGS_LEFT) {
-          while (l++ < width) {
-            out(' ', buffer, idx++, maxlen);
-          }
+        if ((flags & FLAGS_LEFT) && (width > 1U)) {
+          _put_fill(s, ' ', width - 1U);
         }
         format++;
         break;
@@ -864,25 +935,16 @@ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const
         if (!p) {
           p = "(null)";
         }
-        unsigned int l = _strnlen_s(p, precision ? precision : (size_t)-1);
+        const size_t l = _strnlen_s(p, (flags & FLAGS_PRECISION) ? precision : (size_t)-1);
         // pre padding
-        if (flags & FLAGS_PRECISION) {
-          l = (l < precision ? l : precision);
-        }
-        if (!(flags & FLAGS_LEFT)) {
-          while (l++ < width) {
-            out(' ', buffer, idx++, maxlen);
-          }
+        if (!(flags & FLAGS_LEFT) && (l < width)) {
+          _put_fill(s, ' ', width - l);
         }
         // string output
-        while ((*p != 0) && (!(flags & FLAGS_PRECISION) || precision--)) {
-          out(*(p++), buffer, idx++, maxlen);
-        }
+        _put_n(s, p, l);
         // post padding
-        if (flags & FLAGS_LEFT) {
-          while (l++ < width) {
-            out(' ', buffer, idx++, maxlen);
-          }
+        if ((flags & FLAGS_LEFT) && (l < width)) {
+          _put_fill(s, ' ', width - l);
         }
         format++;
         break;
@@ -894,11 +956,11 @@ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const
 #if defined(PRINTF_SUPPORT_LONG_LONG)
         const bool is_ll = sizeof(uintptr_t) == sizeof(long long);
         if (is_ll) {
-          idx = _ntoa_long_long(out, buffer, idx, maxlen, (uintptr_t)va_arg(va, void*), false, 16U, precision, width, flags);
+          _ntoa_long_long(s, (uintptr_t)va_arg(va, void*), false, 16U, precision, width, flags);
         }
         else {
 #endif
-          idx = _ntoa_long(out, buffer, idx, maxlen, (unsigned long)((uintptr_t)va_arg(va, void*)), false, 16U, precision, width, flags);
+          _ntoa_long(s, (unsigned long)((uintptr_t)va_arg(va, void*)), false, 16U, precision, width, flags);
 #if defined(PRINTF_SUPPORT_LONG_LONG)
         }
 #endif
@@ -907,35 +969,41 @@ static int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const
       }
 
       case '%' :
-        out('%', buffer, idx++, maxlen);
+        _put(s, '%');
         format++;
         break;
 
       default :
-        out(*format, buffer, idx++, maxlen);
+        _put(s, *format);
         format++;
         break;
     }
   }
 
   // termination
-  out((char)0, buffer, idx < maxlen ? idx : maxlen - 1U, maxlen);
-
-  // return written chars without terminating \0
-  return (int)idx;
+  if (s->max) {
+    s->buf[s->idx < s->max ? s->idx : s->max - 1U] = (char)0;
+  }
 }
 
 
 ///////////////////////////////////////////////////////////////////////////////
 
+static void _putchar_sink(char character, void* arg)
+{
+  (void)arg;
+  _putchar(character);
+}
+
+
 int printf(const char* format, ...)
 {
   va_list va;
   va_start(va, format);
-  char buffer[1];
-  const int ret = _vsnprintf(_out_char, buffer, (size_t)-1, format, va);
+  Sink s = { NULL, 0U, 0U, _putchar_sink, NULL };
+  _vsnprintf(&s, format, va);
   va_end(va);
-  return ret;
+  return (int)s.idx;
 }
 
 
@@ -943,9 +1011,10 @@ int sprintf(char* buffer, const char* format, ...)
 {
   va_list va;
   va_start(va, format);
-  const int ret = _vsnprintf(_out_buffer, buffer, (size_t)-1, format, va);
+  Sink s = { buffer, 0U, (size_t)-1, NULL, NULL };
+  _vsnprintf(&s, format, va);
   va_end(va);
-  return ret;
+  return (int)s.idx;
 }
 
 
@@ -953,22 +1022,26 @@ int snprintf(char* buffer, size_t count, const char* format, ...)
 {
   va_list va;
   va_start(va, format);
-  const int ret = _vsnprintf(_out_buffer, buffer, count, format, va);
+  Sink s = { buffer, 0U, buffer ? count : 0U, NULL, NULL };
+  _vsnprintf(&s, format, va);
   va_end(va);
-  return ret;
+  return (int)s.idx;
 }
 
 
 int vprintf(const char* format, va_list va)
 {
-  char buffer[1];
-  return _vsnprintf(_out_char, buffer, (size_t)-1, format, va);
+  Sink s = { NULL, 0U, 0U, _putchar_sink, NULL };
+  _vsnprintf(&s, format, va);
+  return (int)s.idx;
 }
 
 
 int vsnprintf(char* buffer, size_t count, const char* format, va_list va)
 {
-  return _vsnprintf(_out_buffer, buffer, count, format, va);
+  Sink s = { buffer, 0U, buffer ? count : 0U, NULL, NULL };
+  _vsnprintf(&s, format, va);
+  return (int)s.idx;
 }
 
 
@@ -976,8 +1049,8 @@ int fctprintf(void (*out)(char character, void* arg), void* arg, const char* for
 {
   va_list va;
   va_start(va, format);
-  const out_fct_wrap_type out_fct_wrap = { out, arg };
-  const int ret = _vsnprintf(_out_fct, (char*)(uintptr_t)&out_fct_wrap, (size_t)-1, format, va);
+  Sink s = { NULL, 0U, 0U, out, arg };
+  _vsnprintf(&s, format, va);
   va_end(va);
-  return ret;
+  return (int)s.idx;
 }
